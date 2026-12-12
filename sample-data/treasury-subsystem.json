@@ -1,0 +1,96 @@
+{
+  "name": "Treasury Wire Settlement Subsystem",
+  "description": "Sample custom legacy schema demonstrating dynamic GraphLens normalization and impact analysis.",
+  "nodes": [
+    {
+      "id": "app-treasury",
+      "name": "Treasury Portal",
+      "type": "Application",
+      "domain": "Treasury",
+      "criticality": "high",
+      "owner": "Treasury Engineering",
+      "description": "FX treasury settlement and liquidity management application."
+    },
+    {
+      "id": "prog-fx",
+      "name": "FXRATE_CALC",
+      "type": "Program",
+      "domain": "Treasury",
+      "criticality": "high",
+      "description": "Computes live FX spread and spot conversion rates."
+    },
+    {
+      "id": "prog-swiftsend",
+      "name": "SWIFT_MT103",
+      "type": "Program",
+      "domain": "Treasury",
+      "criticality": "high",
+      "description": "Generates and dispatches outbound SWIFT MT103 wire messages."
+    },
+    {
+      "id": "prog-nostro",
+      "name": "NOSTRO_RECON",
+      "type": "Program",
+      "domain": "Treasury",
+      "criticality": "medium",
+      "description": "End-of-day Nostro account reconciliation batch job."
+    },
+    {
+      "id": "tbl-fx",
+      "name": "FX_RATES",
+      "type": "Table",
+      "domain": "Treasury",
+      "criticality": "medium",
+      "description": "Reference table storing intraday currency spot rates."
+    },
+    {
+      "id": "tbl-wire",
+      "name": "SWIFT_OUTBOX",
+      "type": "Table",
+      "domain": "Treasury",
+      "criticality": "high",
+      "description": "Outbound SWIFT payment instruction staging table."
+    },
+    {
+      "id": "fld-fx-spot",
+      "name": "FX.SPOT_RATE",
+      "type": "Field",
+      "domain": "Treasury",
+      "criticality": "high",
+      "description": "Precision 6-decimal spot exchange rate used across wires and reconciliations."
+    },
+    {
+      "id": "fld-wire-amt",
+      "name": "SWIFT.SETTLEMENT_AMT",
+      "type": "Field",
+      "domain": "Treasury",
+      "criticality": "high",
+      "description": "Converted settlement amount transmitted on MT103."
+    },
+    {
+      "id": "rule-fx01",
+      "name": "BR-TREASURY-01: Cutoff Window",
+      "type": "BusinessRule",
+      "domain": "Treasury",
+      "criticality": "medium",
+      "description": "Enforces currency cutoff schedules and spot rate staleness limits."
+    }
+  ],
+  "edges": [
+    { "source": "app-treasury", "target": "prog-fx", "type": "CONTAINS" },
+    { "source": "app-treasury", "target": "prog-swiftsend", "type": "CONTAINS" },
+    { "source": "app-treasury", "target": "prog-nostro", "type": "CONTAINS" },
+    { "source": "prog-swiftsend", "target": "prog-fx", "type": "CALLS" },
+    { "source": "prog-nostro", "target": "prog-fx", "type": "CALLS" },
+    { "source": "prog-fx", "target": "tbl-fx", "type": "READS" },
+    { "source": "prog-swiftsend", "target": "tbl-wire", "type": "WRITES" },
+    { "source": "prog-nostro", "target": "tbl-wire", "type": "READS" },
+    { "source": "tbl-fx", "target": "fld-fx-spot", "type": "CONTAINS" },
+    { "source": "tbl-wire", "target": "fld-wire-amt", "type": "CONTAINS" },
+    { "source": "prog-fx", "target": "fld-fx-spot", "type": "READS" },
+    { "source": "prog-swiftsend", "target": "fld-wire-amt", "type": "WRITES" },
+    { "source": "fld-wire-amt", "target": "fld-fx-spot", "type": "DEPENDS_ON" },
+    { "source": "prog-swiftsend", "target": "rule-fx01", "type": "ENFORCES" },
+    { "source": "rule-fx01", "target": "fld-fx-spot", "type": "DEPENDS_ON" }
+  ]
+}
