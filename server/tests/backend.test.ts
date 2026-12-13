@@ -232,4 +232,51 @@ describe('Express 5 API Integration', () => {
     expect(demoReset.status).toBe(200);
     expect(demoReset.body.nodeCount).toBe(16);
   });
+
+  it('rehydrates uploaded JSON dataset from encrypted session cookies on a fresh server instance', async () => {
+    const appA = createApp();
+    const uploadRes = await request(appA)
+      .post('/api/sources/upload')
+      .attach(
+        'file',
+        Buffer.from(
+          JSON.stringify({
+            name: 'QuickPay Application',
+            nodes: [
+              { id: 'qp-app', name: 'QuickPay Application', type: 'Application' },
+              { id: 'svc-payment', name: 'Payment Service', type: 'Program' },
+              { id: 'tbl-payments', name: 'PAYMENTS', type: 'Table' },
+            ],
+            edges: [
+              { source: 'qp-app', target: 'svc-payment', type: 'CONTAINS' },
+              { source: 'svc-payment', target: 'tbl-payments', type: 'WRITES' },
+            ],
+          })
+        ),
+        'quickpay.json'
+      );
+    expect(uploadRes.status).toBe(200);
+
+    const setCookies = uploadRes.headers['set-cookie'];
+    expect(Array.isArray(setCookies)).toBe(true);
+    const cookieHeader = (setCookies as string[]).map((c) => c.split(';')[0]).join('; ');
+
+    // Simulate a cold/different serverless container with an unknown session ID removed from RAM
+    const forgedSidOnly = cookieHeader.replace(/graphlens_sid=([^;]+)/, 'graphlens_sid=cold-instance-id.invalid');
+    expect(forgedSidOnly).toContain('graphlens_data=');
+
+    const appB = createApp();
+    const inspectorRes = await request(appB)
+      .get('/api/graph/node/svc-payment')
+      .set('Cookie', cookieHeader);
+    expect(inspectorRes.status).toBe(200);
+    expect(inspectorRes.body.node.name).toBe('Payment Service');
+
+    const statusRes = await request(appB)
+      .get('/api/sources/status')
+      .set('Cookie', cookieHeader);
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.body.activeSource).toBe('json');
+    expect(statusRes.body.nodeCount).toBe(3);
+  });
 });

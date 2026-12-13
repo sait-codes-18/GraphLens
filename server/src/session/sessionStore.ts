@@ -1,4 +1,8 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import type { NextFunction, Request, Response } from 'express';
 import type {
   ActivityItem,
@@ -11,6 +15,12 @@ import { DEMO_DATASET } from '../data/demoDataset.js';
 import type { Neo4jConnectionConfig } from '../services/neo4jService.js';
 
 export const SESSION_COOKIE_NAME = 'graphlens_sid';
+const STATE_COOKIE_NAME = 'graphlens_state';
+const DATA_COOKIE_NAME = 'graphlens_data';
+const MAX_COOKIE_VALUE_LEN = 3600;
+const TMP_SESSION_DIR = path.join(os.tmpdir(), 'graphlens-sessions');
+
+const ENC_KEY = crypto.createHash('sha256').update(env.SESSION_SECRET).digest();
 
 export interface SessionState {
   id: string;
@@ -31,6 +41,12 @@ export interface SessionState {
   };
   createdAt: number;
   lastAccessedAt: number;
+}
+
+interface SealedSessionMeta {
+  activeSource: DataSourceType;
+  settings: SessionState['settings'];
+  neo4jConfig?: SessionState['neo4jConfig'];
 }
 
 const sessions = new Map<string, SessionState>();
@@ -80,6 +96,16 @@ function createInitialSession(id: string): SessionState {
   };
 }
 
+function cookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: 'lax' as const,
+    secure: env.NODE_ENV === 'production',
+    maxAge: 1000 * 60 * 60 * 24 * 7,
+    path: '/',
+  };
+}
+
 function signSessionId(id: string): string {
   const hmac = crypto
     .createHmac('sha256', env.SESSION_SECRET)
@@ -105,6 +131,99 @@ function verifySignedSessionCookie(token: unknown): string | null {
   if (sigBuf.length !== expBuf.length) return null;
   if (!crypto.timingSafeEqual(sigBuf, expBuf)) return null;
   return id;
+}
+
+function sealPayload(payload: unknown): string {
+  const compressed = zlib.deflateRawSync(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', ENC_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(compressed), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+function unsealPayload<T>(token: unknown): T | null {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const iv = Buffer.from(parts[0], 'base64url');
+    const tag = Buffer.from(parts[1], 'base64url');
+    const encrypted = Buffer.from(parts[2], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', ENC_KEY, iv);
+    decipher.setAuthTag(tag);
+    const compressed = Buffer.concat([decipher.update(encrypted), decipher.final()]);
+    const json = zlib.inflateRawSync(compressed).toString('utf8');
+    return JSON.parse(json) as T;
+  } catch {
+    return null;
+  }
+}
+
+function getTmpSessionPath(id: string): string {
+  const safeId = id.replace(/[^a-zA-Z0-9_-]/g, '');
+  return path.join(TMP_SESSION_DIR, `${safeId}.json`);
+}
+
+function writeTmpSession(session: SessionState): void {
+  try {
+    fs.mkdirSync(TMP_SESSION_DIR, { recursive: true });
+    fs.writeFileSync(getTmpSessionPath(session.id), JSON.stringify(session), 'utf8');
+  } catch {
+    // Ignore read-only / tmp errors cleanly
+  }
+}
+
+function readTmpSession(id: string): SessionState | null {
+  try {
+    const file = getTmpSessionPath(id);
+    if (!fs.existsSync(file)) return null;
+    const raw = fs.readFileSync(file, 'utf8');
+    const parsed = JSON.parse(raw) as SessionState;
+    if (parsed && parsed.id === id && parsed.dataset?.nodes && parsed.dataset?.edges) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function persistSessionState(session: SessionState, res: Response): void {
+  const opts = cookieOptions();
+  const meta: SealedSessionMeta = {
+    activeSource: session.activeSource,
+    settings: session.settings,
+    neo4jConfig: session.neo4jConfig,
+  };
+
+  const sealedMeta = sealPayload(meta);
+  if (sealedMeta.length <= MAX_COOKIE_VALUE_LEN) {
+    res.cookie(STATE_COOKIE_NAME, sealedMeta, opts);
+  }
+
+  if (session.activeSource === 'json') {
+    const sealedData = sealPayload(session.dataset);
+    if (sealedData.length <= MAX_COOKIE_VALUE_LEN) {
+      res.cookie(DATA_COOKIE_NAME, sealedData, opts);
+    } else {
+      res.clearCookie(DATA_COOKIE_NAME, {
+        path: '/',
+        httpOnly: true,
+        sameSite: 'lax',
+        secure: env.NODE_ENV === 'production',
+      });
+    }
+  } else {
+    res.clearCookie(DATA_COOKIE_NAME, {
+      path: '/',
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: env.NODE_ENV === 'production',
+    });
+  }
+
+  writeTmpSession(session);
 }
 
 export function appendActivity(
@@ -140,21 +259,39 @@ export function sessionMiddleware(req: Request, res: Response, next: NextFunctio
   const rawCookie = req.cookies?.[SESSION_COOKIE_NAME];
   let sessionId = verifySignedSessionCookie(rawCookie);
 
-  if (!sessionId || !sessions.has(sessionId)) {
+  if (!sessionId) {
     sessionId = crypto.randomUUID();
-    const fresh = createInitialSession(sessionId);
-    sessions.set(sessionId, fresh);
-
-    res.cookie(SESSION_COOKIE_NAME, signSessionId(sessionId), {
-      httpOnly: true,
-      sameSite: 'lax',
-      secure: env.NODE_ENV === 'production',
-      maxAge: 1000 * 60 * 60 * 24 * 7,
-      path: '/',
-    });
+    res.cookie(SESSION_COOKIE_NAME, signSessionId(sessionId), cookieOptions());
   }
 
-  const session = sessions.get(sessionId)!;
+  let session = sessions.get(sessionId);
+
+  if (!session) {
+    session = readTmpSession(sessionId) ?? createInitialSession(sessionId);
+
+    const sealedMeta = unsealPayload<SealedSessionMeta>(req.cookies?.[STATE_COOKIE_NAME]);
+    if (sealedMeta) {
+      if (sealedMeta.settings) session.settings = sealedMeta.settings;
+      if (sealedMeta.neo4jConfig) session.neo4jConfig = sealedMeta.neo4jConfig;
+      if (sealedMeta.activeSource === 'neo4j' && sealedMeta.neo4jConfig) {
+        session.activeSource = 'neo4j';
+      }
+    }
+
+    const sealedData = unsealPayload<GraphDataset>(req.cookies?.[DATA_COOKIE_NAME]);
+    if (
+      sealedData &&
+      Array.isArray(sealedData.nodes) &&
+      Array.isArray(sealedData.edges) &&
+      (!sealedMeta || sealedMeta.activeSource === 'json')
+    ) {
+      session.activeSource = 'json';
+      session.dataset = sealedData;
+    }
+
+    sessions.set(sessionId, session);
+  }
+
   session.lastAccessedAt = Date.now();
   (req as unknown as { graphSession: SessionState }).graphSession = session;
   next();

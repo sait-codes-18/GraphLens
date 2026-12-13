@@ -1,4 +1,10 @@
-import { createApi, fetchBaseQuery } from '@reduxjs/toolkit/query/react';
+import {
+  createApi,
+  fetchBaseQuery,
+  type BaseQueryFn,
+  type FetchArgs,
+  type FetchBaseQueryError,
+} from '@reduxjs/toolkit/query/react';
 import type {
   DashboardSummary,
   DataSourceStatus,
@@ -29,12 +35,100 @@ export interface Neo4jCredentialsPayload {
   password: string;
 }
 
+const ACTIVE_JSON_STORAGE_KEY = 'graphlens_active_json_upload';
+
+export function saveCachedJsonUpload(fileName: string, rawText: string): void {
+  try {
+    if (rawText.length <= 2 * 1024 * 1024) {
+      sessionStorage.setItem(
+        ACTIVE_JSON_STORAGE_KEY,
+        JSON.stringify({ fileName, rawText })
+      );
+    }
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearCachedJsonUpload(): void {
+  try {
+    sessionStorage.removeItem(ACTIVE_JSON_STORAGE_KEY);
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function readCachedJsonUpload(): { fileName: string; rawText: string } | null {
+  try {
+    const raw = sessionStorage.getItem(ACTIVE_JSON_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { fileName?: string; rawText?: string };
+    if (typeof parsed.fileName === 'string' && typeof parsed.rawText === 'string') {
+      return { fileName: parsed.fileName, rawText: parsed.rawText };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const rawBaseQuery = fetchBaseQuery({
+  baseUrl: '/api',
+  credentials: 'include',
+});
+
+let pendingRehydrate: Promise<boolean> | null = null;
+
+const baseQueryWithSessionSync: BaseQueryFn<
+  string | FetchArgs,
+  unknown,
+  FetchBaseQueryError
+> = async (args, api, extraOptions) => {
+  let result = await rawBaseQuery(args, api, extraOptions);
+
+  const url = typeof args === 'string' ? args : args.url;
+  const isSourceMutation =
+    url.startsWith('/sources/demo') ||
+    url.startsWith('/sources/upload') ||
+    url.startsWith('/sources/neo4j/connect');
+
+  if (!isSourceMutation) {
+    const serverSource = result.meta?.response?.headers.get('X-GraphLens-Active-Source');
+    const cached = readCachedJsonUpload();
+    if (serverSource === 'demo' && cached) {
+      if (!pendingRehydrate) {
+        pendingRehydrate = (async () => {
+          try {
+            const fd = new FormData();
+            fd.append(
+              'file',
+              new Blob([cached.rawText], { type: 'application/json' }),
+              cached.fileName
+            );
+            const syncRes = await rawBaseQuery(
+              { url: '/sources/upload', method: 'POST', body: fd },
+              api,
+              extraOptions
+            );
+            return !syncRes.error;
+          } finally {
+            pendingRehydrate = null;
+          }
+        })();
+      }
+      const rehydrated = await pendingRehydrate;
+      if (rehydrated) {
+        result = await rawBaseQuery(args, api, extraOptions);
+      }
+    }
+  }
+
+  return result;
+};
+
 export const graphLensApi = createApi({
   reducerPath: 'graphLensApi',
-  baseQuery: fetchBaseQuery({
-    baseUrl: '/api',
-    credentials: 'include',
-  }),
+  baseQuery: baseQueryWithSessionSync,
   tagTypes: ['Dashboard', 'Graph', 'Sources', 'History', 'Node'],
   endpoints: (builder) => ({
     getDashboard: builder.query<DashboardSummary, void>({

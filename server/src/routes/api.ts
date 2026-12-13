@@ -36,11 +36,28 @@ import {
 import {
   appendActivity,
   getSession,
+  persistSessionState,
   resetSessionToDemo,
   type SessionState,
 } from '../session/sessionStore.js';
 
 const router = express.Router();
+
+function safeDecodeParam(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+router.use((req, res, next) => {
+  const session = getSession(req);
+  if (session) {
+    res.setHeader('X-GraphLens-Active-Source', session.activeSource);
+  }
+  next();
+});
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -170,7 +187,7 @@ router.get('/graph', async (req, res) => {
 
 router.get('/graph/node/:id', async (req, res) => {
   const session = getSession(req);
-  const nodeId = decodeURIComponent(req.params.id);
+  const nodeId = safeDecodeParam(req.params.id);
 
   if (session.activeSource === 'neo4j' && session.neo4jConfig) {
     const details = await fetchNeo4jInspectorDetails(
@@ -192,7 +209,7 @@ router.get('/graph/node/:id', async (req, res) => {
 
 router.get('/graph/node/:id/neighbors', async (req, res) => {
   const session = getSession(req);
-  const nodeId = decodeURIComponent(req.params.id);
+  const nodeId = safeDecodeParam(req.params.id);
 
   if (session.activeSource === 'neo4j' && session.neo4jConfig) {
     const neighbors = await fetchNeo4jNodeNeighbors(session.neo4jConfig, nodeId);
@@ -482,6 +499,8 @@ router.get('/sources/status', async (req, res) => {
 router.post('/sources/demo', (req, res) => {
   const session = getSession(req);
   resetSessionToDemo(session);
+  persistSessionState(session, res);
+  res.setHeader('X-GraphLens-Active-Source', session.activeSource);
   res.json({
     ok: true,
     activeSource: session.activeSource,
@@ -516,6 +535,8 @@ router.post('/sources/upload', upload.single('file'), (req, res) => {
     const normalized = validateAndNormalizeJsonDataset(rawJson, fallbackName);
     session.dataset = normalized;
     session.activeSource = 'json';
+    persistSessionState(session, res);
+    res.setHeader('X-GraphLens-Active-Source', session.activeSource);
 
     const schema = buildSchemaSummary(normalized, 'json');
     appendActivity(session, {
@@ -586,6 +607,8 @@ router.post('/sources/neo4j/connect', async (req, res) => {
       error: undefined,
     };
     session.activeSource = 'neo4j';
+    persistSessionState(session, res);
+    res.setHeader('X-GraphLens-Active-Source', session.activeSource);
 
     appendActivity(session, {
       kind: 'connection',
@@ -627,6 +650,7 @@ router.patch('/settings', (req, res) => {
     ...session.settings,
     ...parsed.data,
   };
+  persistSessionState(session, res);
 
   res.json({ ok: true, settings: session.settings });
 });

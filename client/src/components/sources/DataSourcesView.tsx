@@ -7,6 +7,8 @@ import {
   UploadCloud,
 } from 'lucide-react';
 import {
+  clearCachedJsonUpload,
+  saveCachedJsonUpload,
   useConnectNeo4jMutation,
   useGetGraphQuery,
   useGetSourcesStatusQuery,
@@ -67,11 +69,13 @@ export function DataSourcesView() {
       return;
     }
 
+    const rawText = await file.text();
     const formData = new FormData();
     formData.append('file', file);
 
     try {
       const res = await uploadJson(formData).unwrap();
+      saveCachedJsonUpload(file.name, rawText);
       dispatch(resetExplorerToOverview(undefined));
       setUploadMsg({
         type: 'success',
@@ -108,6 +112,7 @@ export function DataSourcesView() {
     setNeo4jMsg(null);
     try {
       const res = await connectNeo4j({ uri, database, username, password }).unwrap();
+      clearCachedJsonUpload();
       dispatch(resetExplorerToOverview(undefined));
       setNeo4jMsg({
         type: 'success',
@@ -125,6 +130,7 @@ export function DataSourcesView() {
     setUploadMsg(null);
     setNeo4jMsg(null);
     await switchToDemo().unwrap();
+    clearCachedJsonUpload();
     dispatch(resetExplorerToOverview(undefined));
   }
 
